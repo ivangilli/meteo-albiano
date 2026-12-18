@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#16313b">
+  <title>Meteo Albiano | Temperature</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: #16313b;
+      background: #f3f6f7;
+      font-synthesis: none;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; }
+    header { background: #16313b; color: white; padding: 28px max(22px, calc((100% - 1120px) / 2)); }
+    h1 { margin: 0; font-size: clamp(1.7rem, 5vw, 2.2rem); }
+    header p { margin: 7px 0 0; color: #c7e4e6; }
+    main { width: min(1120px, calc(100% - 32px)); margin: 28px auto; }
+    .filters, .table-wrap { background: white; border-radius: 12px; box-shadow: 0 5px 22px #16313b0b; }
+    .filters { display: flex; flex-wrap: wrap; align-items: end; gap: 14px; padding: 18px; }
+    label { display: grid; gap: 6px; font-size: .88rem; font-weight: 650; }
+    select, button { min-height: 43px; border: 1px solid #cbd7da; border-radius: 7px; padding: 9px 12px; font: inherit; }
+    select { background: white; color: inherit; }
+    button { border: 0; background: #116a6b; color: white; font-weight: 700; cursor: pointer; }
+    button:hover { background: #0c5556; }
+    button:disabled { opacity: .58; cursor: wait; }
+    #load { margin-left: auto; }
+    .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 14px; margin: 24px 2px 12px; }
+    h2 { margin: 0; font-size: 1.3rem; }
+    #pdf { white-space: nowrap; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: center; }
+    th, td { padding: 11px 15px; border-bottom: 1px solid #e8edef; }
+    th { background: #e3ecee; font-size: .9rem; }
+    th:first-child, td:first-child { text-align: left; }
+    tbody tr:nth-child(odd) { background: #f7f9fa; }
+    td.cold { background: #ffd8a8; color: #762b00; font-weight: 700; }
+    .notes, #status { color: #58717c; font-size: .88rem; line-height: 1.55; }
+    #status { min-height: 1.5em; margin: 14px 2px 0; }
+    footer { margin: 16px 2px; color: #116a6b; font-size: .9rem; }
+    a { color: inherit; }
+    @media (max-width: 560px) {
+      header { padding: 22px 18px; }
+      main { width: min(100% - 20px, 1120px); margin-top: 16px; }
+      .filters { align-items: stretch; gap: 10px; padding: 13px; }
+      label { flex: 1 1 125px; }
+      label:last-of-type { flex-basis: 100%; }
+      #load { flex: 1 1 100%; margin: 0; }
+      .toolbar { align-items: flex-start; }
+      th, td { padding: 10px 9px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Meteo Albiano</h1>
+    <p>Stazione T0117 · Albiano (Cave di Porfido) · 780 m</p>
+  </header>
+  <main>
+    <form class="filters" id="filters">
+      <label for="month">Mese
+        <select id="month" name="month">
+          {% for number in range(1, 13) %}
+          <option value="{{ number }}" {% if number == current_month %}selected{% endif %}>{{ months[number - 1] }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label for="year">Anno
+        <select id="year" name="year">
+          {% for year in years %}
+          <option value="{{ year }}" {% if year == current_year %}selected{% endif %}>{{ year }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label for="clock">Riferimento orario
+        <select id="clock" name="clock">
+          {% for value, label in clocks.items() %}
+          <option value="{{ value }}">{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <button id="load" type="submit">Carica temperature</button>
+    </form>
+
+    <div class="toolbar">
+      <h2 id="heading">Temperature giornaliere</h2>
+      <button id="pdf" type="button" hidden>Scarica PDF</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th scope="col">Data</th><th scope="col">Giorno</th><th scope="col">08:00 (°C)</th><th scope="col">10:00 (°C)</th></tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p class="notes">n.d. = misura mancante · — = orario futuro · * = non validato · ! = incerto · ~ = altro codice non validato. Le temperature inferiori a 1 °C sono evidenziate.</p>
+    <p id="status" role="status" aria-live="polite"></p>
+    <footer>Fonte: <a href="https://archivio.meteotrentino.it/share/#/stazioni/T0117" target="_blank" rel="noopener noreferrer">Meteotrentino · archivio dati ufficiale (CC BY 4.0)</a></footer>
+  </main>
+  <script>
+    const form = document.querySelector("#filters");
+    const loadButton = document.querySelector("#load");
+    const pdfButton = document.querySelector("#pdf");
+    const status = document.querySelector("#status");
+    const rows = document.querySelector("#rows");
+    const heading = document.querySelector("#heading");
+
+    function queryString() {
+      return new URLSearchParams(new FormData(form)).toString();
+    }
+
+    async function loadMonth(event) {
+      if (event) event.preventDefault();
+      loadButton.disabled = true;
+      pdfButton.hidden = true;
+      rows.replaceChildren();
+      status.textContent = "Consultazione dell'archivio Meteotrentino…";
+      try {
+        const response = await fetch(`/api/month?${queryString()}`);
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Caricamento non riuscito.");
+        heading.textContent = `${data.month_name} ${data.year}`;
+        for (const day of data.days) {
+          const row = document.createElement("tr");
+          for (const [value, isCold] of [
+            [day.date, false],
+            [day.weekday, false],
+            [day.at8, day.cold8],
+            [day.at10, day.cold10],
+          ]) {
+            const cell = document.createElement("td");
+            cell.textContent = value;
+            if (isCold) cell.className = "cold";
+            row.append(cell);
+          }
+          rows.append(row);
+        }
+        status.textContent = `${data.available} letture disponibili su ${data.expected} · Ultima misura in archivio: ${data.latest} (ora solare).`;
+        pdfButton.hidden = false;
+      } catch (error) {
+        status.textContent = error.message || "Caricamento non riuscito. Riprova.";
+      } finally {
+        loadButton.disabled = false;
+      }
+    }
+
+    form.addEventListener("submit", loadMonth);
+    pdfButton.addEventListener("click", () => {
+      window.location.href = `/api/month.pdf?${queryString()}`;
+    });
+    loadMonth();
+  </script>
+</body>
+</html>
