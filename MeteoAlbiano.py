@@ -31,6 +31,8 @@ BASE = "https://archivio.meteotrentino.it/share/"
 STATION = "T0117"
 NAME = "Albiano (Cave di Porfido)"
 VARIABLE = "400.00"
+RAIN_VARIABLE = "10.00"
+RAIN_THRESHOLD = 1.5
 MONTHS = ["Gennaio", "Febbraio", "Marzo", "Aprile", "Maggio", "Giugno",
           "Luglio", "Agosto", "Settembre", "Ottobre", "Novembre", "Dicembre"]
 WEEKDAYS = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"]
@@ -104,11 +106,11 @@ def month_days(year: int, month: int) -> list[dt.date]:
     return [dt.date(year, month, day) for day in range(1, calendar.monthrange(year, month)[1] + 1)]
 
 
-def select_series(catalog: dict) -> dict:
+def select_series(catalog: dict, variable: str = VARIABLE) -> dict:
     item = next((s for s in catalog.get("series", [])
-                 if s.get("station") == STATION and s.get("code") == VARIABLE), None)
+                 if s.get("station") == STATION and s.get("code") == variable), None)
     if not item:
-        raise RuntimeError("La serie T0117 / 400.00 non è disponibile nel catalogo.")
+        raise RuntimeError(f"La serie {STATION} / {variable} non è disponibile nel catalogo.")
     return item
 
 
@@ -156,7 +158,7 @@ def extract_month(parquet_file: Path, year: int, month: int, clock: str,
                   source_last, fetched)
 
 
-def fetch_month(year: int, month: int, clock: str, update=lambda msg: None) -> Result:
+def fetch_series_month(year: int, month: int, clock: str, variable: str, extractor, update):
     current = now_rome()
     if year < 2019 or (year, month) > (current.year, current.month):
         raise ValueError("Selezionare un mese da marzo 2019 fino al mese corrente.")
@@ -165,7 +167,7 @@ def fetch_month(year: int, month: int, clock: str, update=lambda msg: None) -> R
     for attempt in range(2):
         update("Consultazione del catalogo ufficiale...")
         catalog = json.loads(request_bytes(BASE + "catalog/series.json"))
-        series = select_series(catalog)
+        series = select_series(catalog, variable)
         path = (series.get("file_current") if series.get("current_year") == year else series.get("file"))
         path = path or series.get("file")
         update("Scaricamento delle misure originali...")
@@ -173,20 +175,164 @@ def fetch_month(year: int, month: int, clock: str, update=lambda msg: None) -> R
             payload = request_bytes(safe_archive_url(path))
         except RuntimeError as err:
             if attempt == 0 and isinstance(err.__cause__, urllib.error.HTTPError) and err.__cause__.code == 404:
-                continue  # L'archivio può essere rigenerato fra catalogo e download.
+                continue
             raise
         if not payload.startswith(b"PAR1") or not payload.endswith(b"PAR1"):
             raise RuntimeError("Il server non ha restituito un file Parquet valido.")
-        update("Estrazione delle letture delle 08:00 e 10:00...")
+        update("Elaborazione delle misure originali...")
         with tempfile.TemporaryDirectory(prefix="MeteoAlbiano_") as folder:
             p = Path(folder) / "misure.parquet"
             p.write_bytes(payload)
-            return extract_month(p, year, month, clock, current, str(series.get("last", "")))
+            return extractor(p, year, month, clock, current, str(series.get("last", "")))
     raise RuntimeError("L'archivio è in aggiornamento. Riprovare tra qualche minuto.")
+
+
+def fetch_month(year: int, month: int, clock: str, update=lambda msg: None) -> Result:
+    return fetch_series_month(year, month, clock, VARIABLE, extract_month, update)
+
+
+@dataclass(frozen=True)
+class RainDay:
+    date: dt.date
+    mm: float | None
+    samples: int
+    expected: int
+    quality: str
+    future: bool = False
+
+    @property
+    def complete(self) -> bool:
+        return self.samples == self.expected and self.mm is not None
+
+    @property
+    def over_threshold(self) -> bool:
+        return self.mm is not None and self.mm >= RAIN_THRESHOLD - 1e-9
+
+    @property
+    def display(self) -> str:
+        if self.future:
+            return "—"
+        if self.mm is None:
+            return "n.d."
+        value = f"{self.mm:.1f}".replace(".", ",")
+        return value if self.complete else value + " (parz.)"
+
+
+@dataclass(frozen=True)
+class RainResult:
+    year: int
+    month: int
+    clock: str
+    days: list[RainDay]
+    source_last: str
+    fetched: dt.datetime
+
+    @property
+    def available(self) -> int:
+        return sum(d.complete for d in self.days)
+
+
+def extract_rain_month(parquet_file: Path, year: int, month: int, clock: str,
+                       fetched: dt.datetime | None = None, source_last: str = "") -> RainResult:
+    """Somma dei totali originali di 5 minuti in un giorno 00-24.
+    Il timestamp è il termine dell'intervallo: mezzanotte finale appartiene
+    al giorno appena concluso. Le giornate incomplete non sono totali finali.
+    """
+    import duckdb
+    fetched = fetched or now_rome()
+    zone = SOLAR if clock == "solare" else ROME
+    ranges = []
+    for day in month_days(year, month):
+        start = int(dt.datetime.combine(day, dt.time(), zone).timestamp())
+        end = int(dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), zone).timestamp())
+        ranges.append((day, start, end))
+    cutoff = min(ranges[-1][2], int(fetched.timestamp()))
+    records = []
+    if cutoff > ranges[0][1]:
+        query = """
+            SELECT epoch(time)::BIGINT AS stamp, value, quality
+            FROM read_parquet(?)
+            WHERE time > to_timestamp(?) AND time <= to_timestamp(?)
+              AND quality NOT IN (151, 255)
+              AND value IS NOT NULL AND isfinite(value) AND value >= 0
+        """
+        with duckdb.connect(":memory:") as con:
+            records = con.execute(query, [str(parquet_file), ranges[0][1], cutoff]).fetchall()
+    # Deduplicare istanti, privilegiando misure validate come per la temperatura.
+    by_stamp = {}
+    for stamp, value, quality in records:
+        if quality is None or stamp % 300 or not math.isfinite(value):
+            continue
+        measure = Measure(float(value), int(quality))
+        prior = by_stamp.get(stamp)
+        if prior is None or (measure.quality in (1, 2, 3) and prior.quality not in (1, 2, 3)):
+            by_stamp[stamp] = measure
+    results = []
+    for day, start, end in ranges:
+        expected = (end - start) // 300
+        measurements = [by_stamp[t] for t in range(start + 300, end + 1, 300) if t in by_stamp]
+        codes = sorted({m.quality for m in measurements})
+        quality = "Validato" if codes and all(c in (1, 2, 3) for c in codes) else "Non validato / incerto" if codes else "—"
+        results.append(RainDay(day, math.fsum(m.value for m in measurements) if measurements else None,
+                               len(measurements), expected, quality, start >= int(fetched.timestamp())))
+    return RainResult(year, month, clock, results, source_last, fetched)
+
+
+def fetch_rain_month(year: int, month: int, clock: str, update=lambda msg: None) -> RainResult:
+    return fetch_series_month(year, month, clock, RAIN_VARIABLE, extract_rain_month, update)
 
 
 def date_label(day: dt.date) -> str:
     return day.strftime("%d/%m/%Y")
+
+
+# Calendario civile e patronale di Albiano. Il 4 ottobre torna festivo dal
+# 2026 (L. 151/2025); non alterare gli anni d'archivio precedenti.
+# CCPL porfido Trento: patrono del luogo abituale di lavoro; Comune di Albiano:
+# San Biagio, 3 febbraio. Le chiusure aziendali specifiche non sono deducibili.
+FIXED_HOLIDAYS = {
+    (1, 1): "Capodanno", (1, 6): "Epifania", (2, 3): "San Biagio",
+    (4, 25): "Liberazione", (5, 1): "Festa del lavoro",
+    (6, 2): "Festa della Repubblica", (8, 15): "Ferragosto",
+    (11, 1): "Ognissanti", (12, 8): "Immacolata",
+    (12, 25): "Natale", (12, 26): "Santo Stefano",
+}
+
+
+def easter_sunday(year: int) -> dt.date:
+    """Computus gregoriano (Meeus/Jones/Butcher)."""
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day0 = divmod(h + l - 7 * m + 114, 31)
+    return dt.date(year, month, day0 + 1)
+
+
+def holiday_name(day: dt.date) -> str | None:
+    if day.year >= 2026 and (day.month, day.day) == (10, 4):
+        return "San Francesco"
+    fixed = FIXED_HOLIDAYS.get((day.month, day.day))
+    if fixed:
+        return fixed
+    easter = easter_sunday(day.year)
+    if day == easter:
+        return "Pasqua"
+    if day == easter + dt.timedelta(days=1):
+        return "Pasquetta"
+    return None
+
+
+def day_type(day: dt.date) -> str:
+    """Una festività nominata ha precedenza sul normale weekend."""
+    if holiday_name(day):
+        return "holiday"
+    return "weekend" if day.weekday() >= 5 else "workday"
 
 
 def latest_label(timestamp: str) -> str:
@@ -204,7 +350,8 @@ def cell_text(m: Measure | None, day: dt.date, hour: int, result: Result) -> str
 
 
 # PDF vettoriale autonomo, A4, font Helvetica standard (nessuna libreria PDF).
-def make_pdf(result: Result, destination: Path | None = None) -> bytes:
+def make_pdf(result: Result | RainResult, destination: Path | None = None) -> bytes:
+    is_rain = isinstance(result, RainResult)
     W, H = 595.28, 841.89
     ops: list[bytes] = []
     def add(s):
@@ -220,38 +367,70 @@ def make_pdf(result: Result, destination: Path | None = None) -> bytes:
     navy="0.08 0.20 0.28"; teal="0.0 0.35 0.36"; grey="0.36 0.42 0.46"
     rect(0,0,W,8,teal)
     text(41,40,"METEO ALBIANO",11,True,teal)
-    text(41,68,f"Temperature di {MONTHS[result.month-1].lower()} {result.year}",23,True,navy)
+    title = "Precipitazioni di" if is_rain else "Temperature di"
+    text(41,68,f"{title} {MONTHS[result.month-1].lower()} {result.year}",23,True,navy)
     text(41,90,f"Stazione {STATION}  |  {NAME}  |  780 m s.l.m.",11,True)
-    text(41,108,"Temperatura istantanea dell'aria (serie 400.00)  -  " + ZONE_LABELS[result.clock],9)
+    description = "Precipitazione 00-24 (somma misure 5 min, serie 10.00)" if is_rain else "Temperatura istantanea dell'aria (serie 400.00)"
+    text(41,108,description + "  -  " + ZONE_LABELS[result.clock],8 if is_rain else 9)
     text(41,124,"Ultima misura in archivio: " + latest_label(result.source_last) + " (ora solare)",9,False,grey)
-    text(41,139,f"Elaborato: {result.fetched.astimezone(ROME).strftime('%d/%m/%Y %H:%M')}  |  Letture disponibili: {result.available}/{len(result.days)*2}",9,False,grey)
+    coverage = f"Giorni completi: {result.available}/{len(result.days)}" if is_rain else f"Letture disponibili: {result.available}/{len(result.days)*2}"
+    text(41,139,f"Elaborato: {result.fetched.astimezone(ROME).strftime('%d/%m/%Y %H:%M')}  |  {coverage}",9,False,grey)
     x0=41; width=W-82; y=152; rh=18.4
     rect(x0,y,width,25,navy)
     text(52,y+16,"Data",10,True,"1 1 1")
     text(190,y+16,"Giorno",10,True,"1 1 1")
-    text(305,y+16,"08:00  (°C)",10,True,"1 1 1")
-    text(434,y+16,"10:00  (°C)",10,True,"1 1 1")
+    text(305,y+16,"Pioggia (mm)" if is_rain else "08:00  (°C)",10,True,"1 1 1")
+    text(434,y+16,"Letture / attese" if is_rain else "10:00  (°C)",10,True,"1 1 1")
     y+=25
     for i, d in enumerate(result.days):
-        if i%2==0:
+        kind = day_type(d.date)
+        holiday = holiday_name(d.date)
+        if kind == "holiday":
+            rect(x0,y,width,rh,"1.0 0.92 0.92")
+        elif kind == "weekend":
+            rect(x0,y,width,rh,"0.88 0.91 0.93")
+        elif i%2==0:
             rect(x0,y,width,rh,"0.95 0.97 0.98")
-        text(52,y+12.4,date_label(d.date),10)
-        text(190,y+12.4,WEEKDAYS[d.date.weekday()],10)
-        for x,hour,m in ((305,8,d.at8),(434,10,d.at10)):
-            cold=m is not None and m.value < 1
-            if cold:
-                rect(x-12,y+1,112,rh-2,"1.0 0.84 0.62")
-            text(x,y+12.4,cell_text(m,d.date,hour,result),10,m is not None,
-                 "0.46 0.17 0.0" if cold else navy if m is not None else grey)
+        label_color = "0.55 0.18 0.18" if holiday else navy
+        text(52,y+12.4,date_label(d.date),10,bool(holiday),label_color)
+        weekday = WEEKDAYS[d.date.weekday()]
+        if holiday:
+            text(190,y+11.8,weekday + " - " + holiday,8,True,label_color)
+        else:
+            text(190,y+12.4,weekday,10)
+        if is_rain:
+            if d.over_threshold:
+                rect(293,y+1,112,rh-2,"1.0 0.84 0.62")
+            value = d.display + (" *" if d.mm is not None and d.quality != "Validato" else "")
+            text(305,y+12.4,value,10,d.over_threshold, "0.46 0.17 0.0" if d.over_threshold else navy)
+            text(434,y+12.4,f"{d.samples}/{d.expected}",9,False,grey)
+        else:
+            for x,hour,m in ((305,8,d.at8),(434,10,d.at10)):
+                cold=m is not None and m.value < 1
+                if cold:
+                    rect(x-12,y+1,112,rh-2,"1.0 0.84 0.62")
+                text(x,y+12.4,cell_text(m,d.date,hour,result),10,m is not None,
+                     "0.46 0.17 0.0" if cold else navy if m is not None else grey)
         y+=rh
     line(x0,y,x0+width)
     footer = y+16
-    text(41,footer,"n.d. = misura mancante  |  — = orario futuro rispetto all'elaborazione",8,False,grey)
-    text(41,footer+12,QUALITY_NOTE,8,False,grey)
-    text(41,footer+24,"Le misure sono originali: non vengono interpolate o sostituite con stime AI.",8,False,grey)
-    text(41,footer+36,SOURCE_NOTE,8,False,grey)
-    text(41,footer+48,BASE,8,False,teal)
-    text(525,footer+48,"1/1",8,False,grey)
+    if is_rain:
+        text(41,footer,"n.d. = dati mancanti  |  — = futuro  |  parz. = totale incompleto  |  * = non validato/incerto",8,False,grey)
+        text(41,footer+12,"Soglia orientativa INPS 1,5 mm (circolare 139/2016 §6.4); non implica concessione CIGO.",8,False,grey)
+        text(41,footer+24,"Valutare orario, condizioni effettive e pioggia dei giorni precedenti (mess. INPS 1856/2017).",8,False,grey)
+    else:
+        text(41,footer,"n.d. = misura mancante  |  — = orario futuro rispetto all'elaborazione",8,False,grey)
+        text(41,footer+12,QUALITY_NOTE,8,False,grey)
+        text(41,footer+24,"Le misure sono originali: non vengono interpolate o sostituite con stime AI.",8,False,grey)
+    rect(41,footer+29,10,8,"1.0 0.92 0.92")
+    text(54,footer+36,"Festività nazionali e San Biagio",8,False,grey)
+    rect(200,footer+29,10,8,"0.88 0.91 0.93")
+    text(213,footer+36,"Weekend",8,False,grey)
+    rect(274,footer+29,10,8,"1.0 0.84 0.62")
+    text(287,footer+36,"Pioggia >= 1,5 mm" if is_rain else "Temperatura < 1 °C",8,False,grey)
+    text(41,footer+48,SOURCE_NOTE,8,False,grey)
+    text(41,footer+60,BASE,8,False,teal)
+    text(525,footer+60,"1/1",8,False,grey)
     stream=b"\n".join(ops)
     objects=[
         b"<< /Type /Catalog /Pages 2 0 R >>",

@@ -20,6 +20,11 @@
     header p { margin: 7px 0 0; color: #c7e4e6; }
     main { width: min(1120px, calc(100% - 32px)); margin: 28px auto; }
     .filters, .table-wrap { background: white; border-radius: 12px; box-shadow: 0 5px 22px #16313b0b; }
+    .mode-switch { display:flex; gap:4px; background:#e3ecee; padding:4px; border-radius:9px; margin:0 0 12px; }
+    .mode-switch button { background:transparent; color:#16313b; flex:1; min-height:40px; }
+    .mode-switch button[aria-pressed="true"] { background:#116a6b; color:white; }
+    .mode-switch button:focus-visible { outline:2px solid #16313b; }
+    [hidden] { display:none !important; }
     .filters { display: flex; flex-wrap: wrap; align-items: end; gap: 14px; padding: 18px; }
     label { display: grid; gap: 6px; font-size: .88rem; font-weight: 650; }
     select, button { min-height: 43px; border: 1px solid #cbd7da; border-radius: 7px; padding: 9px 12px; font: inherit; }
@@ -37,6 +42,17 @@
     th { background: #e3ecee; font-size: .9rem; }
     th:first-child, td:first-child { text-align: left; }
     tbody tr:nth-child(odd) { background: #f7f9fa; }
+    tbody tr.weekend { background: #e0e8ed; }
+    tbody tr.holiday { background: #ffebeb; }
+    tbody tr.holiday td:first-child, tbody tr.holiday td:nth-child(2) { color: #8c2e2e; font-weight: 650; }
+    .holiday-name { display: block; font-size: .73rem; font-weight: 600; }
+    .legend { display: flex; flex-wrap: wrap; gap: 7px 15px; margin: 10px 2px; color: #58717c; font-size: .82rem; }
+    .legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .swatch { display: inline-block; width: 15px; height: 15px; border: 1px solid #d6dfe0; border-radius: 3px; }
+    .swatch.workday { background: #fff; }
+    .swatch.weekend { background: #e0e8ed; }
+    .swatch.holiday { background: #ffebeb; }
+    .swatch.cold { background: #ffd8a8; }
     td.cold { background: #ffd8a8; color: #762b00; font-weight: 700; }
     .notes, #status { color: #58717c; font-size: .88rem; line-height: 1.55; }
     #status { min-height: 1.5em; margin: 14px 2px 0; }
@@ -60,7 +76,12 @@
     <p>Stazione T0117 · Albiano (Cave di Porfido) · 780 m</p>
   </header>
   <main>
+    <nav class="mode-switch" aria-label="Tipo di misura">
+      <button id="mode-temperature" type="button" aria-pressed="true">Temperature</button>
+      <button id="mode-rain" type="button" aria-pressed="false">Precipitazioni</button>
+    </nav>
     <form class="filters" id="filters">
+      <input type="hidden" name="mode" id="mode" value="temperature">
       <label for="month">Mese
         <select id="month" name="month">
           {% for number in range(1, 13) %}
@@ -92,12 +113,19 @@
     <div class="table-wrap">
       <table>
         <thead>
-          <tr><th scope="col">Data</th><th scope="col">Giorno</th><th scope="col">08:00 (°C)</th><th scope="col">10:00 (°C)</th></tr>
+          <tr><th scope="col">Data</th><th scope="col">Giorno</th><th scope="col" id="measure1">08:00 (°C)</th><th scope="col" id="measure2">10:00 (°C)</th></tr>
         </thead>
         <tbody id="rows"></tbody>
       </table>
     </div>
-    <p class="notes">n.d. = misura mancante · — = orario futuro · * = non validato · ! = incerto · ~ = altro codice non validato. Le temperature inferiori a 1 °C sono evidenziate.</p>
+    <div class="legend" aria-label="Legenda calendario">
+      <span><i class="swatch workday"></i> Lavorativo (lun–ven)</span>
+      <span><i class="swatch weekend"></i> Weekend</span>
+      <span><i class="swatch holiday"></i> Festività nazionali e San Biagio</span>
+      <span><i class="swatch cold"></i> <span id="threshold-label">Sotto 1 °C</span></span>
+    </div>
+    <p class="notes" id="temperature-notes">n.d. = misura mancante · — = orario futuro · * = non validato · ! = incerto · ~ = altro codice non validato. Le temperature inferiori a 1 °C sono evidenziate.</p>
+    <p class="notes" id="rain-notes" hidden>Totale 00:00–24:00 nel riferimento orario selezionato, somma delle misure originali ogni 5 minuti (serie 10.00). Parz. = totale incompleto; n.d. = misura mancante; — = giorno futuro. Il valore 1,5 mm è indicativo per le escavazioni: non attribuisce automaticamente la CIGO. Vanno considerati anche orario delle precipitazioni, condizioni della cava e pioggia dei giorni precedenti. <a href="https://servizi2.inps.it/CircolariZIP/Circolare%20numero%20139%20del%2001-08-2016.pdf#page=11" target="_blank" rel="noopener noreferrer">Circolare INPS 139/2016, §6.4</a> · <a href="https://servizi2.inps.it/servizi/Bussola/VisualizzaDoc.aspx?Accessibile=yes&amp;sVirtualURL=%2FMessaggi%2FMessaggio+numero+1856+del+03-05-2017.htm" target="_blank" rel="noopener noreferrer">Messaggio 1856/2017</a>.</p>
     <p id="status" role="status" aria-live="polite"></p>
     <footer>Fonte: <a href="https://archivio.meteotrentino.it/share/#/stazioni/T0117" target="_blank" rel="noopener noreferrer">Meteotrentino · archivio dati ufficiale (CC BY 4.0)</a></footer>
   </main>
@@ -109,12 +137,35 @@
     const rows = document.querySelector("#rows");
     const heading = document.querySelector("#heading");
 
+    const mode = document.querySelector("#mode");
+    const modeTemp = document.querySelector("#mode-temperature");
+    const modeRain = document.querySelector("#mode-rain");
+    const tempNotes = document.querySelector("#temperature-notes");
+    const rainNotes = document.querySelector("#rain-notes");
+    let requestId = 0;
+    function setMode(value) {
+      mode.value = value;
+      const rain = value === "rain";
+      modeTemp.setAttribute("aria-pressed", String(!rain));
+      modeRain.setAttribute("aria-pressed", String(rain));
+      document.querySelector("#measure1").textContent = rain ? "Pioggia (mm)" : "08:00 (°C)";
+      document.querySelector("#measure2").textContent = rain ? "Letture / attese" : "10:00 (°C)";
+      document.querySelector("#threshold-label").textContent = rain ? "Almeno 1,5 mm" : "Sotto 1 °C";
+      heading.textContent = rain ? "Precipitazioni giornaliere" : "Temperature giornaliere";
+      loadButton.textContent = rain ? "Carica precipitazioni" : "Carica temperature";
+      tempNotes.hidden = rain;
+      rainNotes.hidden = !rain;
+      loadMonth();
+    }
+
     function queryString() {
       return new URLSearchParams(new FormData(form)).toString();
     }
 
     async function loadMonth(event) {
       if (event) event.preventDefault();
+      const id = ++requestId;
+      const rain = mode.value === "rain";
       loadButton.disabled = true;
       pdfButton.hidden = true;
       rows.replaceChildren();
@@ -122,32 +173,56 @@
       try {
         const response = await fetch(`/api/month?${queryString()}`);
         const data = await response.json();
+        if (id !== requestId) return;
         if (!response.ok) throw new Error(data.error || "Caricamento non riuscito.");
-        heading.textContent = `${data.month_name} ${data.year}`;
+        heading.textContent = `${rain ? "Precipitazioni" : "Temperature"} · ${data.month_name} ${data.year}`;
         for (const day of data.days) {
           const row = document.createElement("tr");
-          for (const [value, isCold] of [
+          if (day.day_type === "holiday" || day.day_type === "weekend") {
+            row.className = day.day_type;
+          }
+          const values = rain ? [
+            [day.date, false],
+            [day.weekday, false],
+            [day.rain, day.over_threshold],
+            [day.future ? "—" : `${day.samples}/${day.expected_samples}`, false],
+          ] : [
             [day.date, false],
             [day.weekday, false],
             [day.at8, day.cold8],
             [day.at10, day.cold10],
-          ]) {
+          ];
+          for (const [value, highlight] of values) {
             const cell = document.createElement("td");
             cell.textContent = value;
-            if (isCold) cell.className = "cold";
+            if (highlight) cell.className = "cold";
+            if (rain && row.children.length === 2 && day.mm !== null && day.quality !== "Validato") {
+              cell.textContent += " *";
+              cell.title = day.quality;
+            }
+            if (row.children.length === 1 && day.holiday) {
+              const name = document.createElement("span");
+              name.className = "holiday-name";
+              name.textContent = day.holiday;
+              cell.append(name);
+            }
             row.append(cell);
           }
           rows.append(row);
         }
-        status.textContent = `${data.available} letture disponibili su ${data.expected} · Ultima misura in archivio: ${data.latest} (ora solare).`;
+        status.textContent = rain
+          ? `${data.available} giorni completi su ${data.expected} · Ultima misura in archivio: ${data.latest} (ora solare). * = non validato/incerto.`
+          : `${data.available} letture disponibili su ${data.expected} · Ultima misura in archivio: ${data.latest} (ora solare).`;
         pdfButton.hidden = false;
       } catch (error) {
-        status.textContent = error.message || "Caricamento non riuscito. Riprova.";
+        if (id === requestId) status.textContent = error.message || "Caricamento non riuscito. Riprova.";
       } finally {
-        loadButton.disabled = false;
+        if (id === requestId) loadButton.disabled = false;
       }
     }
 
+    modeTemp.addEventListener("click", () => setMode("temperature"));
+    modeRain.addEventListener("click", () => setMode("rain"));
     form.addEventListener("submit", loadMonth);
     pdfButton.addEventListener("click", () => {
       window.location.href = `/api/month.pdf?${queryString()}`;
